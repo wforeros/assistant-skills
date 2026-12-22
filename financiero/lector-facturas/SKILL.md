@@ -3,6 +3,11 @@ name: lector-facturas
 description: Record and query personal expenses from receipt photos or short text messages.
 version: 1.0.0
 platforms: [linux, macos]
+required_environment_variables:
+  - name: EXPENSES_DRIVE_REMOTE
+    prompt: "rclone destination for receipt photos, e.g. gdrive:Facturas"
+    help: "Configure a Google Drive remote with: rclone config"
+    required_for: "Uploading receipt photos to Google Drive"
 metadata:
   hermes:
     tags: [expenses, receipts, finance]
@@ -24,7 +29,8 @@ Script: `python3 ${HERMES_SKILL_DIR}/scripts/expenses.py <command>`. Every comma
 | `list [--month YYYY-MM] [--limit N]` | Show expenses, newest first |
 | `summary [--month YYYY-MM]` | Totals by currency and category (default: this month) |
 | `update ID [fields] [--status ready]` | Fix or confirm an expense |
-| `delete ID` | Remove an expense |
+| `delete ID` | Remove an expense (its photo stays in Drive) |
+| `sync` | Retry photo uploads that are pending |
 | `export --output FILE.csv` | Export everything to a new CSV file (never overwrites) |
 
 Fields: `--description --merchant --tax-id --address --city --date YYYY-MM-DD
@@ -38,9 +44,12 @@ Categories: groceries, restaurant, transport, health, home, leisure, other.
 4. Resolve dates such as "ayer" to YYYY-MM-DD. For a text expense with no date, omit `--date`
    (today is used). For a photo with no readable date, omit it too.
 5. A bank or card is the payment method, not the merchant.
-6. For a photo, add `--image PATH` when you have the local file path, to detect repeated photos.
+6. For a photo, always add `--image PATH` with the local file path: it detects repeated photos
+   and uploads the photo to Google Drive. If you have no path, save without it and say so.
 7. Run `add`, then reply in the user's language with the saved values, the id and any `warnings`.
 8. If the user confirms, run `update ID --status ready`.
+9. If the reply has `"drive": "pending"`, say the expense is saved but the photo is not uploaded
+   yet, and run `sync` later.
 
 Example:
 

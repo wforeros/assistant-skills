@@ -6,8 +6,11 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
+import subprocess
 import sys
+import unicodedata
 from datetime import date, datetime
 from pathlib import Path
 
@@ -21,6 +24,7 @@ MAX_AMOUNT = 1e12
 MAX_ID = 2**63 - 1  # largest integer SQLite can store
 MAX_LIMIT = 1000
 MAX_IMAGE_BYTES = 32 * 1024 * 1024  # Discord's default attachment limit in Hermes
+UPLOAD_TIMEOUT = 90  # seconds
 
 
 class JsonParser(argparse.ArgumentParser):
@@ -54,20 +58,27 @@ def bounded_int(maximum: int):
     return parse
 
 
-def hash_image(path: Path) -> str:
-    """Hash a receipt file, refusing anything that is not a reasonably sized image or PDF."""
+def read_image(path: Path) -> tuple[bytes, str]:
+    """Return the content and extension of a receipt file, refusing anything that is not a reasonably sized image or PDF."""
     if not path.is_file():
         raise ValueError("--image must be a regular file")
     with path.open("rb") as file:
         data = file.read(MAX_IMAGE_BYTES + 1)  # bounded, to protect the Pi's RAM
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError("--image is too large")
-    is_image = (data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF8", b"%PDF-"))
-                or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
-                or (data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"mif1", b"avif")))
-    if not is_image:
-        raise ValueError("--image is not an image or PDF")
-    return hashlib.sha256(data).hexdigest()
+    if data.startswith(b"\xff\xd8\xff"):
+        return data, "jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return data, "png"
+    if data.startswith(b"GIF8"):
+        return data, "gif"
+    if data.startswith(b"%PDF-"):
+        return data, "pdf"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "webp"
+    if data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"mif1", b"avif"):
+        return data, "avif" if data[8:12] == b"avif" else "heic"
+    raise ValueError("--image is not an image or PDF")
 
 
 def iso_date(text: str) -> str:
@@ -110,13 +121,18 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument("--month", type=month)
     listing.add_argument("--limit", type=bounded_int(MAX_LIMIT), default=20)
     commands.add_parser("summary").add_argument("--month", type=month)
+    commands.add_parser("sync")
     commands.add_parser("export").add_argument("--output", type=Path, required=True)
     return parser
 
 
+def database_path() -> Path:
+    return Path(os.environ.get("EXPENSES_DB") or DEFAULT_DB).expanduser()
+
+
 def connect() -> sqlite3.Connection:
     custom = os.environ.get("EXPENSES_DB")
-    path = Path(custom or DEFAULT_DB).expanduser()
+    path = database_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
     # Owner-only, also for files created by earlier versions. A custom folder may be
@@ -131,6 +147,11 @@ def connect() -> sqlite3.Connection:
         description TEXT, merchant TEXT, tax_id TEXT, address TEXT, city TEXT,
         purchase_date TEXT, total REAL, tax REAL, currency TEXT,
         payment_method TEXT, category TEXT)""")
+    # Columns added after the first version
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(expenses)")}
+    for column in ("drive_path", "pending_file"):
+        if column not in existing:
+            db.execute(f"ALTER TABLE expenses ADD COLUMN {column} TEXT")
     return db
 
 
@@ -157,12 +178,52 @@ def find_warnings(db, args) -> list[str]:
     return warnings
 
 
+def slug(text: str) -> str:
+    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")[:40] or "factura"
+
+
+def drive_path(remote: str, values: dict, expense_id: int, image_hash: str, extension: str) -> str:
+    when = values["purchase_date"] or values["created_at"][:10]
+    label = slug(values["merchant"] or values["description"] or "")
+    # The hash keeps names unique even if the database is recreated and ids start over
+    name = f"{when}_{label}_{values['total']:.0f}_id{expense_id}_{image_hash[:8]}.{extension}"
+    separator = "" if remote.endswith((":", "/")) else "/"
+    return f"{remote}{separator}{when[:4]}/{when[5:7]}/{name}"
+
+
+def upload_pending(db, expense_id: int | None = None) -> dict:
+    """Upload queued photos. Each success is committed and its local copy removed."""
+    query = "SELECT id, drive_path, pending_file FROM expenses WHERE pending_file IS NOT NULL"
+    rows = db.execute(query + (" AND id = ?" if expense_id else ""),
+                      (expense_id,) if expense_id else ()).fetchall()
+    uploaded, failed = [], []
+    for row in rows:
+        try:
+            # --immutable: never modify a file that already exists in Drive
+            subprocess.run(["rclone", "copyto", "--immutable", "--", row["pending_file"],
+                            row["drive_path"]], check=True, capture_output=True, text=True,
+                           timeout=UPLOAD_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = (getattr(error, "stderr", None) or str(error))
+            detail = detail if isinstance(detail, str) else str(error)
+            lines = detail.strip().splitlines() or [type(error).__name__]
+            failed.append({"id": row["id"], "error": lines[-1][:200]})
+            continue
+        with db:
+            db.execute("UPDATE expenses SET pending_file = NULL WHERE id = ?", (row["id"],))
+        Path(row["pending_file"]).unlink(missing_ok=True)
+        uploaded.append(row["id"])
+    return {"uploaded": uploaded, "pending": failed}
+
+
 def add_expense(db, args) -> dict:
     if not args.total:
         raise ValueError("a total greater than zero is required")
     image_hash = None
     if args.image:
-        image_hash = hash_image(args.image)
+        data, extension = read_image(args.image)
+        image_hash = hashlib.sha256(data).hexdigest()
         row = db.execute("SELECT id FROM expenses WHERE image_hash = ?", (image_hash,)).fetchone()
         if row:
             raise ValueError(f"this photo is already saved as expense #{row['id']}")
@@ -179,12 +240,31 @@ def add_expense(db, args) -> dict:
     cursor = db.execute(
         f"INSERT INTO expenses ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
         tuple(values.values()))
-    return {"id": cursor.lastrowid, **{f: values[f] for f in FIELDS},
+    expense_id = cursor.lastrowid
+    remote = os.environ.get("EXPENSES_DRIVE_REMOTE")
+    if remote and image_hash:
+        # Keep our own copy: the agent's image cache is temporary
+        folder = database_path().parent / "pending"
+        pending = folder.resolve() / f"{image_hash}.{extension}"
+        try:
+            folder.mkdir(exist_ok=True)
+            pending.write_bytes(data)
+        except OSError as error:
+            if pending.is_file():
+                pending.unlink()  # partial copy, e.g. disk full
+            warnings.append(f"photo not uploaded to Drive: {error.strerror}")
+        else:
+            db.execute("UPDATE expenses SET drive_path = ?, pending_file = ? WHERE id = ?",
+                       (drive_path(remote, values, expense_id, image_hash, extension),
+                        str(pending), expense_id))
+    elif remote and args.source == "photo":
+        warnings.append("photo not uploaded to Drive: no image path was given")
+    return {"id": expense_id, **{f: values[f] for f in FIELDS},
             "status": values["status"], "warnings": warnings}
 
 
 def public_row(row) -> dict:
-    return {k: row[k] for k in ("id", "status", *FIELDS)}
+    return {k: row[k] for k in ("id", "status", *FIELDS, "drive_path")}
 
 
 def require_found(cursor, expense_id: int) -> None:
@@ -195,7 +275,7 @@ def require_found(cursor, expense_id: int) -> None:
 def export_csv(db, output: Path) -> dict:
     if output.suffix.lower() != ".csv":
         raise ValueError("the output file must end in .csv")
-    columns = ["id", "created_at", "status", *FIELDS]
+    columns = ["id", "created_at", "status", *FIELDS, "drive_path"]
     rows = db.execute(f"SELECT {', '.join(columns)} FROM expenses ORDER BY id").fetchall()
     # "x" never overwrites: it fails if the path exists, including as a symlink
     with output.open("x", newline="", encoding="utf-8-sig") as file:
@@ -224,8 +304,14 @@ def run(db, args) -> dict:
                                  (*changes.values(), args.id)), args.id)
         return public_row(db.execute("SELECT * FROM expenses WHERE id = ?", (args.id,)).fetchone())
     if args.command == "delete":
+        row = db.execute("SELECT drive_path, pending_file FROM expenses WHERE id = ?",
+                         (args.id,)).fetchone()
         require_found(db.execute("DELETE FROM expenses WHERE id = ?", (args.id,)), args.id)
-        return {"deleted": args.id}
+        if row["pending_file"]:
+            Path(row["pending_file"]).unlink(missing_ok=True)
+            return {"deleted": args.id}
+        # The copy in Drive is deliberately kept
+        return {"deleted": args.id, "kept_in_drive": row["drive_path"]}
     if args.command == "list":
         where, params = (f"WHERE {in_month}", (args.month,)) if args.month else ("", ())
         rows = db.execute(f"SELECT * FROM expenses {where} ORDER BY id DESC LIMIT ?",
@@ -246,8 +332,23 @@ def main(argv: list[str] | None = None) -> int:
         args = build_parser().parse_args(argv)
         db = connect()
         try:
-            with db:
-                result = run(db, args)
+            if args.command == "sync":
+                result = upload_pending(db)
+            else:
+                with db:
+                    result = run(db, args)
+                # Upload after committing, so a network failure never loses the expense
+                if args.command == "add":
+                    try:
+                        upload = upload_pending(db, result["id"])
+                    except (OSError, sqlite3.Error) as error:
+                        upload = {"uploaded": [], "pending": [{"error": str(error)}]}
+                    if upload["uploaded"]:
+                        result["drive"] = "uploaded"
+                    elif upload["pending"]:
+                        result["drive"] = "pending"
+                        result["warnings"].append(
+                            "photo upload pending: " + upload["pending"][0]["error"])
         finally:
             db.close()
     except (ValueError, OSError, sqlite3.Error) as error:

@@ -15,8 +15,9 @@ class ExpensesTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
 
-    def run_script(self, *args):
-        env = {**os.environ, "EXPENSES_DB": str(self.folder / "test.db")}
+    def run_script(self, *args, **extra):
+        env = {**os.environ, "EXPENSES_DB": str(self.folder / "test.db"),
+               "EXPENSES_DRIVE_REMOTE": "", **extra}
         process = subprocess.run([sys.executable, str(SCRIPT), *args],
                                  capture_output=True, text=True, env=env)
         return json.loads(process.stdout)
@@ -52,6 +53,61 @@ class ExpensesTests(unittest.TestCase):
         for args in (("add", "--source", "text"), ("add", "--source", "text", "--total", "nan"),
                      ("delete", "9"), ("summary", "--month", "x"), ("unknown",)):
             self.assertFalse(self.run_script(*args)["ok"], args)
+
+    def fake_drive(self, exit_code):
+        """A stand-in rclone that logs its arguments."""
+        rclone = self.folder / "rclone"
+        rclone.write_text(f'#!/bin/sh\necho "$@" >> "{self.folder}/calls"\n'
+                          f'echo "no network" >&2\nexit {exit_code}\n')
+        rclone.chmod(0o755)
+        return {"EXPENSES_DRIVE_REMOTE": "gdrive:Facturas",
+                "PATH": f"{self.folder}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_failed_upload_is_kept_and_retried(self):
+        image = self.folder / "photo.jpg"
+        image.write_bytes(b"\xff\xd8\xff fake jpeg")
+        added = self.run_script("add", "--source", "photo", "--total", "200000", "--merchant",
+                                "Éxito Ñ/..", "--date", "2026-12-20", "--image", str(image),
+                                **self.fake_drive(1))
+        self.assertEqual((added["ok"], added["drive"], added["status"]), (True, "pending", "ready"))
+        image.unlink()  # the agent's cache expires
+        self.assertEqual(len(list((self.folder / "pending").iterdir())), 1)
+        self.assertEqual(self.run_script("sync", **self.fake_drive(0))["uploaded"], [1])
+        self.assertEqual(list((self.folder / "pending").iterdir()), [])
+        path = self.run_script("list")["expenses"][0]["drive_path"]
+        self.assertRegex(path, r"^gdrive:Facturas/2026/12/2026-12-20_exito-n_200000_id1_\w{8}\.jpg$")
+        self.assertIn("copyto --immutable", (self.folder / "calls").read_text())
+        self.assertEqual(self.run_script("delete", "1")["kept_in_drive"], path)
+
+    def test_drive_problems_never_lose_the_expense(self):
+        def add(number, **env):
+            image = self.folder / f"{number}.jpg"
+            image.write_bytes(b"\xff\xd8\xff" + str(number).encode())
+            return self.run_script("add", "--source", "photo", "--total", str(number), "--merchant",
+                                   "x", "--date", "2026-12-20", "--image", str(image), **env)
+
+        remote = "gdrive:Facturas"
+        missing = add(1, EXPENSES_DRIVE_REMOTE=remote, PATH=str(self.folder / "empty"))
+        silent = self.fake_drive(1)
+        (self.folder / "rclone").write_text("#!/bin/sh\necho >&2\nexit 1\n")
+        blank = add(2, **silent)
+        for result in (missing, blank):
+            self.assertEqual((result["ok"], result["drive"]), (True, "pending"), result)
+        # The local queue cannot be created: a file is in the way
+        for file in (self.folder / "pending").iterdir():
+            file.unlink()
+        (self.folder / "pending").rmdir()
+        (self.folder / "pending").write_text("")
+        blocked = add(3, **silent)
+        self.assertTrue(blocked["ok"])
+        self.assertIn("not uploaded", blocked["warnings"][0])
+        self.assertEqual(len(self.run_script("list")["expenses"]), 3)
+
+    def test_photo_without_path_warns(self):
+        added = self.run_script("add", "--source", "photo", "--total", "1", "--merchant", "x",
+                                "--date", "2026-12-20", **self.fake_drive(0))
+        self.assertIn("not uploaded", added["warnings"][0])
+        self.assertFalse((self.folder / "calls").exists())
 
     def test_export_never_overwrites(self):
         target = self.folder / "other.csv"
