@@ -12,11 +12,15 @@ from datetime import date, datetime
 from pathlib import Path
 
 CATEGORIES = ["groceries", "restaurant", "transport", "health", "home", "leisure", "other"]
-FIELDS = ["description", "merchant", "tax_id", "address", "city", "purchase_date",
-          "total", "tax", "currency", "payment_method", "category"]
+TEXT_FIELDS = ["description", "merchant", "tax_id", "address", "city", "payment_method"]
+FIELDS = [*TEXT_FIELDS, "purchase_date", "total", "tax", "currency", "category"]
 DEFAULT_CURRENCY = "COP"
 # Kept outside the skill folder so reinstalling the skill does not erase the data
 DEFAULT_DB = "~/.local/share/lector-facturas/expenses.db"
+MAX_AMOUNT = 1e12
+MAX_ID = 2**63 - 1  # largest integer SQLite can store
+MAX_LIMIT = 1000
+MAX_IMAGE_BYTES = 32 * 1024 * 1024  # Discord's default attachment limit in Hermes
 
 
 class JsonParser(argparse.ArgumentParser):
@@ -24,11 +28,46 @@ class JsonParser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
+def clean_text(text: str) -> str | None:
+    """Trim and collapse tabs, newlines and repeated spaces; blank becomes None."""
+    return " ".join(text.split()) or None
+
+
+def currency_code(text: str) -> str | None:
+    value = clean_text(text)
+    return value.upper() if value else None
+
+
 def amount(text: str) -> float:
     value = float(text)
-    if not math.isfinite(value) or value < 0:
-        raise argparse.ArgumentTypeError("amounts must be zero or positive numbers")
+    if not math.isfinite(value) or not 0 <= value <= MAX_AMOUNT:
+        raise argparse.ArgumentTypeError(f"amounts must be between 0 and {MAX_AMOUNT:.0f}")
     return value
+
+
+def bounded_int(maximum: int):
+    def parse(text: str) -> int:
+        value = int(text)
+        if not 1 <= value <= maximum:
+            raise argparse.ArgumentTypeError(f"must be between 1 and {maximum}")
+        return value
+    return parse
+
+
+def hash_image(path: Path) -> str:
+    """Hash a receipt file, refusing anything that is not a reasonably sized image or PDF."""
+    if not path.is_file():
+        raise ValueError("--image must be a regular file")
+    with path.open("rb") as file:
+        data = file.read(MAX_IMAGE_BYTES + 1)  # bounded, to protect the Pi's RAM
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("--image is too large")
+    is_image = (data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF8", b"%PDF-"))
+                or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+                or (data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"mif1", b"avif")))
+    if not is_image:
+        raise ValueError("--image is not an image or PDF")
+    return hashlib.sha256(data).hexdigest()
 
 
 def iso_date(text: str) -> str:
@@ -41,6 +80,7 @@ def month(text: str) -> str:
 
 def item(text: str) -> dict:
     name, separator, value = text.rpartition("=")
+    name = clean_text(name)
     if not separator or not name:
         raise argparse.ArgumentTypeError('items use the "name=amount" format')
     return {"description": name, "amount": amount(value)}
@@ -48,12 +88,12 @@ def item(text: str) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     fields = JsonParser(add_help=False)
-    for name in ("description", "merchant", "tax-id", "address", "city", "payment-method"):
-        fields.add_argument(f"--{name}")
+    for name in TEXT_FIELDS:
+        fields.add_argument(f"--{name.replace('_', '-')}", type=clean_text)
     fields.add_argument("--date", dest="purchase_date", type=iso_date)
     fields.add_argument("--total", type=amount)
     fields.add_argument("--tax", type=amount)
-    fields.add_argument("--currency", type=str.upper)
+    fields.add_argument("--currency", type=currency_code)
     fields.add_argument("--category", choices=CATEGORIES)
 
     parser = JsonParser(description=__doc__)
@@ -63,21 +103,27 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--image", type=Path)
     add.add_argument("--item", dest="items", type=item, action="append", default=[])
     update = commands.add_parser("update", parents=[fields])
-    update.add_argument("id", type=int)
+    update.add_argument("id", type=bounded_int(MAX_ID))
     update.add_argument("--status", choices=["ready", "review"])
-    commands.add_parser("delete").add_argument("id", type=int)
+    commands.add_parser("delete").add_argument("id", type=bounded_int(MAX_ID))
     listing = commands.add_parser("list")
     listing.add_argument("--month", type=month)
-    listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--limit", type=bounded_int(MAX_LIMIT), default=20)
     commands.add_parser("summary").add_argument("--month", type=month)
     commands.add_parser("export").add_argument("--output", type=Path, required=True)
     return parser
 
 
 def connect() -> sqlite3.Connection:
-    path = Path(os.environ.get("EXPENSES_DB") or DEFAULT_DB).expanduser()
+    custom = os.environ.get("EXPENSES_DB")
+    path = Path(custom or DEFAULT_DB).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
+    # Owner-only, also for files created by earlier versions. A custom folder may be
+    # shared on purpose, so only the default one is restricted.
+    path.chmod(0o600)
+    if not custom:
+        path.parent.chmod(0o700)
     db.row_factory = sqlite3.Row
     db.execute("""CREATE TABLE IF NOT EXISTS expenses (
         id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, status TEXT NOT NULL,
@@ -116,7 +162,7 @@ def add_expense(db, args) -> dict:
         raise ValueError("a total greater than zero is required")
     image_hash = None
     if args.image:
-        image_hash = hashlib.sha256(args.image.read_bytes()).hexdigest()
+        image_hash = hash_image(args.image)
         row = db.execute("SELECT id FROM expenses WHERE image_hash = ?", (image_hash,)).fetchone()
         if row:
             raise ValueError(f"this photo is already saved as expense #{row['id']}")
@@ -147,9 +193,12 @@ def require_found(cursor, expense_id: int) -> None:
 
 
 def export_csv(db, output: Path) -> dict:
+    if output.suffix.lower() != ".csv":
+        raise ValueError("the output file must end in .csv")
     columns = ["id", "created_at", "status", *FIELDS]
     rows = db.execute(f"SELECT {', '.join(columns)} FROM expenses ORDER BY id").fetchall()
-    with output.open("w", newline="", encoding="utf-8-sig") as file:
+    # "x" never overwrites: it fails if the path exists, including as a symlink
+    with output.open("x", newline="", encoding="utf-8-sig") as file:
         writer = csv.writer(file)
         writer.writerow(columns)
         for row in rows:
@@ -192,6 +241,7 @@ def run(db, args) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)  # new folders, database and exports are readable by the owner only
     try:
         args = build_parser().parse_args(argv)
         db = connect()
