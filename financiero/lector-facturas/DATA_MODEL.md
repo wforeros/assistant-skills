@@ -2,6 +2,33 @@
 
 Base de datos SQLite, por defecto en `~/.local/share/lector-facturas/expenses.db`.
 
+## Migraciones
+
+Cada cambio al modelo es un archivo en `scripts/migrations/`, con `up` y `down`.
+
+| Versión | Cambio | Al revertirla se pierde |
+|---|---|---|
+| 1 | Tabla `expenses` | No se puede revertir |
+| 2 | Columnas `drive_path` y `pending_file` | Las rutas de las fotos en Drive |
+| 3 | Tabla `payment_methods` y `payment_method_id` | Los medios de pago registrados |
+
+    python3 scripts/expenses.py db-status
+    python3 scripts/expenses.py db-rollback          # una versión atrás
+    python3 scripts/expenses.py db-rollback --to 1
+    python3 scripts/expenses.py db-migrate
+
+- Las migraciones pendientes se aplican solas al usar el script. Una base de datos anterior a
+  este sistema se adopta sin perder datos.
+- Antes de cada cambio se guarda una copia en `backups/`, junto a la base de datos.
+- Todo el cambio ocurre en una transacción: si falla un paso, no se aplica ninguno.
+- Tras un `db-rollback` los demás comandos se detienen, para no volver a migrar sin permiso.
+  Ejecuta `db-migrate`, o vuelve a la versión del código que corresponde.
+- Para restaurar una copia, con Hermes detenido, reemplaza `expenses.db` por el archivo de
+  `backups/`. Se pierde lo registrado después de esa copia.
+
+**Para un cambio nuevo:** crea `m004_nombre.py` con `up` y `down`, agrega una prueba y actualiza
+este documento. No edites una migración que ya se aplicó.
+
 ## Actual
 
 Dos tablas: cada gasto puede apuntar a un medio de pago.

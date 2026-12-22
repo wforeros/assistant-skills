@@ -1,10 +1,12 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "expenses.py"
 
@@ -129,6 +131,58 @@ class ExpensesTests(unittest.TestCase):
         self.assertIn("VISA Bancolombia", [row["payment_method"] for row in summary])
         self.run_script("method-delete", "1")
         self.assertIsNone(self.run_script("list", "--limit", "100")["expenses"][-1]["method_name"])
+
+    def legacy_database(self):
+        """The table as the first version created it, before migrations existed."""
+        db = sqlite3.connect(self.folder / "test.db")
+        db.execute("""CREATE TABLE expenses (
+            id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, status TEXT NOT NULL,
+            source TEXT NOT NULL, image_hash TEXT UNIQUE, items TEXT,
+            description TEXT, merchant TEXT, tax_id TEXT, address TEXT, city TEXT,
+            purchase_date TEXT, total REAL, tax REAL, currency TEXT,
+            payment_method TEXT, category TEXT)""")
+        db.execute("INSERT INTO expenses (created_at, status, source, total, description)"
+                   " VALUES ('2026-12-01', 'ready', 'text', 7, 'old')")
+        db.commit()
+        db.close()
+
+    def test_legacy_data_is_migrated_and_backed_up(self):
+        self.legacy_database()
+        self.assertEqual(self.run_script("list")["expenses"][0]["description"], "old")
+        status = self.run_script("db-status")
+        self.assertEqual((status["version"], len(status["history"])), (3, 3))
+        self.assertEqual(len(list((self.folder / "backups").iterdir())), 1)
+
+    def test_rollback_and_migrate_again(self):
+        self.run_script("add", "--source", "text", "--total", "7")
+        self.run_script("method-add", "--name", "Nequi", "--type", "wallet")
+        down = self.run_script("db-rollback", "--to", "1")
+        self.assertEqual((down["from"], down["to"]), (3, 1))
+        self.assertTrue(Path(down["backup"]).is_file())
+        self.assertIn("rolled back", self.run_script("list")["error"])
+        self.assertFalse(self.run_script("db-rollback")["ok"])
+        self.assertTrue(self.run_script("db-migrate")["ok"])
+        self.assertEqual(self.run_script("list")["expenses"][0]["total"], 7)
+        self.assertEqual(self.run_script("method-list")["payment_methods"], [])
+
+    def test_failed_migration_changes_nothing(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import migrations
+
+        def broken(db):
+            db.execute("CREATE TABLE half_done (x)")
+            raise ValueError("boom")
+
+        self.run_script("add", "--source", "text", "--total", "7")
+        path = self.folder / "test.db"
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        steps = migrations.load() + [(4, "broken", SimpleNamespace(up=broken))]
+        with self.assertRaises(ValueError):
+            migrations.move(db, path, migrations=steps)
+        self.assertEqual(migrations.current_version(db), 3)
+        self.assertEqual(migrations.columns(db, "half_done"), set())
 
     def test_photo_without_path_warns(self):
         added = self.run_script("add", "--source", "photo", "--total", "1", "--merchant", "x",

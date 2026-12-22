@@ -14,6 +14,8 @@ import unicodedata
 from datetime import date, datetime
 from pathlib import Path
 
+import migrations
+
 CATEGORIES = ["groceries", "restaurant", "transport", "health", "home", "leisure", "other"]
 TEXT_FIELDS = ["description", "merchant", "tax_id", "address", "city", "payment_method"]
 FIELDS = [*TEXT_FIELDS, "purchase_date", "total", "tax", "currency", "category"]
@@ -152,6 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("method-delete").add_argument("id", type=bounded_int(MAX_ID))
     commands.add_parser("method-list")
     commands.add_parser("sync")
+    commands.add_parser("db-status")
+    commands.add_parser("db-migrate")
+    commands.add_parser("db-rollback").add_argument("--to", type=bounded_int(MAX_ID))
     commands.add_parser("export").add_argument("--output", type=Path, required=True)
     return parser
 
@@ -171,21 +176,6 @@ def connect() -> sqlite3.Connection:
     if not custom:
         path.parent.chmod(0o700)
     db.row_factory = sqlite3.Row
-    db.execute("""CREATE TABLE IF NOT EXISTS expenses (
-        id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, status TEXT NOT NULL,
-        source TEXT NOT NULL, image_hash TEXT UNIQUE, items TEXT,
-        description TEXT, merchant TEXT, tax_id TEXT, address TEXT, city TEXT,
-        purchase_date TEXT, total REAL, tax REAL, currency TEXT,
-        payment_method TEXT, category TEXT)""")
-    # Columns added after the first version
-    existing = {row["name"] for row in db.execute("PRAGMA table_info(expenses)")}
-    for column, kind in (("drive_path", "TEXT"), ("pending_file", "TEXT"),
-                         ("payment_method_id", "INTEGER")):
-        if column not in existing:
-            db.execute(f"ALTER TABLE expenses ADD COLUMN {column} {kind}")
-    db.execute("""CREATE TABLE IF NOT EXISTS payment_methods (
-        id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, type TEXT NOT NULL,
-        last4 TEXT, aliases TEXT NOT NULL DEFAULT '[]')""")
     return db
 
 
@@ -479,15 +469,41 @@ def run(db, args) -> dict:
     return export_csv(db, args.output)
 
 
+def run_schema(db, args) -> dict:
+    path = database_path()
+    if args.command == "db-status":
+        return {"version": migrations.current_version(db), "latest": len(migrations.load()),
+                "history": migrations.history(db)}
+    if args.command == "db-migrate":
+        return migrations.move(db, path)
+    version = migrations.current_version(db)
+    target = version - 1 if args.to is None else args.to
+    if not 1 <= target < version:
+        raise ValueError(f"cannot roll back from version {version} to {target}")
+    return migrations.move(db, path, target)
+
+
+def ensure_schema(db) -> None:
+    """Apply pending migrations, unless the user rolled back on purpose."""
+    if migrations.rolled_back(db):
+        raise ValueError("the database was rolled back; run db-migrate, or use the older skill"
+                         " version that matches it")
+    migrations.move(db, database_path())
+
+
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)  # new folders, database and exports are readable by the owner only
     try:
         args = build_parser().parse_args(argv)
         db = connect()
         try:
-            if args.command == "sync":
+            if args.command.startswith("db-"):
+                result = run_schema(db, args)
+            elif args.command == "sync":
+                ensure_schema(db)
                 result = upload_pending(db)
             else:
+                ensure_schema(db)
                 with db:
                     result = run(db, args)
                 # Upload after committing, so a network failure never loses the expense
