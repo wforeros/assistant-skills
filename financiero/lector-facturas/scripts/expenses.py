@@ -147,6 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     method = JsonParser(add_help=False)
     method.add_argument("--name", type=payment_text)
     method.add_argument("--type", choices=METHOD_TYPES)
+    method.add_argument("--bank", type=payment_text)
     method.add_argument("--last4", type=last_four)
     method.add_argument("--alias", dest="aliases", type=payment_text, action="append")
     commands.add_parser("method-add", parents=[method])
@@ -240,7 +241,7 @@ def link_unassigned(db) -> int:
 
 
 def public_method(row) -> dict:
-    return {**{k: row[k] for k in ("id", "name", "type", "last4")},
+    return {**{k: row[k] for k in ("id", "name", "type", "bank", "last4")},
             "aliases": json.loads(row["aliases"])}
 
 
@@ -254,7 +255,7 @@ def run_method(db, args) -> dict:
         db.execute("UPDATE expenses SET payment_method_id = NULL WHERE payment_method_id = ?",
                    (args.id,))
         return {"deleted_payment_method": args.id}
-    changes = {k: getattr(args, k) for k in ("name", "type", "last4") if getattr(args, k)}
+    changes = {k: getattr(args, k) for k in ("name", "type", "bank", "last4") if getattr(args, k)}
     if args.aliases:
         changes["aliases"] = json.dumps([a for a in args.aliases if a], ensure_ascii=False)
     if args.command == "method-add":

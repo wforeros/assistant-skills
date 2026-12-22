@@ -35,7 +35,7 @@ Script: `python3 ${HERMES_SKILL_DIR}/scripts/expenses.py <command>`. Every comma
 | `db-migrate` | Apply pending migrations (also automatic) |
 | `db-rollback [--to N]` | Undo schema changes. Only when the user explicitly asks |
 | `method-list` | Show the registered payment methods |
-| `method-add --name N --type T [--last4 1234] [--alias A]` | Register a payment method |
+| `method-add --name N --type T [--bank B] [--last4 1234] [--alias A]` | Register a payment method |
 | `method-update ID [same options]` | Change one (`--alias` replaces all aliases) |
 | `method-delete ID` | Remove one; its expenses are kept |
 | `export --output FILE.csv` | Export everything to a new CSV file (never overwrites) |
@@ -69,6 +69,7 @@ Example:
 - Pass `--payment-method` with the words the user used or the receipt shows, including the last
   4 digits when visible, e.g. 'VISA ****1234'. The script links it to a registered method.
 - Types: credit, debit, cash, wallet, transfer.
+- `--bank` is the issuing bank, e.g. 'Bancolombia'. Omit it for cash or when unknown.
 - **Never ask for or pass a full card number, expiry date or security code.** Only the last 4.
 - On an `unknown payment method` warning, ask whether to register it. Run `method-add` only if
   the user agrees. On an `ambiguous` warning, ask which one and run

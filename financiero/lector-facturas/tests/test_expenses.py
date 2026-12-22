@@ -150,20 +150,29 @@ class ExpensesTests(unittest.TestCase):
         self.legacy_database()
         self.assertEqual(self.run_script("list")["expenses"][0]["description"], "old")
         status = self.run_script("db-status")
-        self.assertEqual((status["version"], len(status["history"])), (3, 3))
+        self.assertEqual((status["version"], len(status["history"])), (4, 4))
         self.assertEqual(len(list((self.folder / "backups").iterdir())), 1)
 
     def test_rollback_and_migrate_again(self):
         self.run_script("add", "--source", "text", "--total", "7")
         self.run_script("method-add", "--name", "Nequi", "--type", "wallet")
         down = self.run_script("db-rollback", "--to", "1")
-        self.assertEqual((down["from"], down["to"]), (3, 1))
+        self.assertEqual((down["from"], down["to"]), (4, 1))
         self.assertTrue(Path(down["backup"]).is_file())
         self.assertIn("rolled back", self.run_script("list")["error"])
         self.assertFalse(self.run_script("db-rollback")["ok"])
         self.assertTrue(self.run_script("db-migrate")["ok"])
         self.assertEqual(self.run_script("list")["expenses"][0]["total"], 7)
         self.assertEqual(self.run_script("method-list")["payment_methods"], [])
+
+    def test_bank_column_keeps_existing_methods(self):
+        self.run_script("method-add", "--name", "VISA", "--type", "credit", "--bank", "Bancolombia")
+        self.assertEqual(self.run_script("db-rollback")["to"], 3)
+        self.run_script("db-migrate")
+        method = self.run_script("method-list")["payment_methods"][0]
+        self.assertEqual((method["name"], method["bank"]), ("VISA", None))
+        updated = self.run_script("method-update", "1", "--bank", "Bancolombia")
+        self.assertEqual(updated["bank"], "Bancolombia")
 
     def test_failed_migration_changes_nothing(self):
         sys.path.insert(0, str(SCRIPT.parent))
@@ -178,10 +187,10 @@ class ExpensesTests(unittest.TestCase):
         path = self.folder / "test.db"
         db = sqlite3.connect(path)
         self.addCleanup(db.close)
-        steps = migrations.load() + [(4, "broken", SimpleNamespace(up=broken))]
+        steps = migrations.load() + [(5, "broken", SimpleNamespace(up=broken))]
         with self.assertRaises(ValueError):
             migrations.move(db, path, migrations=steps)
-        self.assertEqual(migrations.current_version(db), 3)
+        self.assertEqual(migrations.current_version(db), 4)
         self.assertEqual(migrations.columns(db, "half_done"), set())
 
     def test_photo_without_path_warns(self):

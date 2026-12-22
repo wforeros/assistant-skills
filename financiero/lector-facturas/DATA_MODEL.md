@@ -11,6 +11,7 @@ Cada cambio al modelo es un archivo en `scripts/migrations/`, con `up` y `down`.
 | 1 | Tabla `expenses` | No se puede revertir |
 | 2 | Columnas `drive_path` y `pending_file` | Las rutas de las fotos en Drive |
 | 3 | Tabla `payment_methods` y `payment_method_id` | Los medios de pago registrados |
+| 4 | Columna `bank` en `payment_methods` | El banco de cada medio de pago |
 
     python3 scripts/expenses.py db-status
     python3 scripts/expenses.py db-rollback          # una versión atrás
@@ -26,7 +27,7 @@ Cada cambio al modelo es un archivo en `scripts/migrations/`, con `up` y `down`.
 - Para restaurar una copia, con Hermes detenido, reemplaza `expenses.db` por el archivo de
   `backups/`. Se pierde lo registrado después de esa copia.
 
-**Para un cambio nuevo:** crea `m004_nombre.py` con `up` y `down`, agrega una prueba y actualiza
+**Para un cambio nuevo:** crea `m005_nombre.py` con `up` y `down`, agrega una prueba y actualiza
 este documento. No edites una migración que ya se aplicó.
 
 ## Actual
@@ -40,6 +41,7 @@ erDiagram
         integer id PK
         text name UK
         text type "credit, debit, cash, wallet, transfer"
+        text bank "banco emisor"
         text last4 "ultimos 4 digitos"
         text aliases "lista en JSON"
     }
