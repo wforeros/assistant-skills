@@ -31,6 +31,10 @@ Script: `python3 ${HERMES_SKILL_DIR}/scripts/expenses.py <command>`. Every comma
 | `update ID [fields] [--status ready]` | Fix or confirm an expense |
 | `delete ID` | Remove an expense (its photo stays in Drive) |
 | `sync` | Retry photo uploads that are pending |
+| `method-list` | Show the registered payment methods |
+| `method-add --name N --type T [--last4 1234] [--alias A]` | Register a payment method |
+| `method-update ID [same options]` | Change one (`--alias` replaces all aliases) |
+| `method-delete ID` | Remove one; its expenses are kept |
 | `export --output FILE.csv` | Export everything to a new CSV file (never overwrites) |
 
 Fields: `--description --merchant --tax-id --address --city --date YYYY-MM-DD
@@ -57,6 +61,15 @@ Example:
 
     python3 ${HERMES_SKILL_DIR}/scripts/expenses.py add --source text --total 200000 \
       --description 'cervezas' --category leisure --payment-method 'tarjeta VISA Bancol'
+
+## Payment methods
+- Pass `--payment-method` with the words the user used or the receipt shows, including the last
+  4 digits when visible, e.g. 'VISA ****1234'. The script links it to a registered method.
+- Types: credit, debit, cash, wallet, transfer.
+- **Never ask for or pass a full card number, expiry date or security code.** Only the last 4.
+- On an `unknown payment method` warning, ask whether to register it. Run `method-add` only if
+  the user agrees. On an `ambiguous` warning, ask which one and run
+  `update ID --payment-method-id N`.
 
 ## Deleting an expense
 - With an id ("borra el 12"): run `delete 12` and reply which id was deleted.

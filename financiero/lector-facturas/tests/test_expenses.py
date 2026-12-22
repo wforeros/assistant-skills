@@ -103,6 +103,33 @@ class ExpensesTests(unittest.TestCase):
         self.assertIn("not uploaded", blocked["warnings"][0])
         self.assertEqual(len(self.run_script("list")["expenses"]), 3)
 
+    def test_payment_methods(self):
+        def add(method):
+            return self.run_script("add", "--source", "text", "--total", "10",
+                                   "--payment-method", method)
+
+        self.assertEqual(add("visa bancol")["warnings"], [])  # nothing registered yet
+        visa = self.run_script("method-add", "--name", "VISA Bancolombia", "--type", "credit",
+                               "--last4", "1234", "--alias", "visa bancol", "--alias", "visa")
+        self.assertEqual((visa["last4"], visa["linked_expenses"]), ("1234", 1))
+        self.run_script("method-add", "--name", "VISA Davivienda", "--type", "debit",
+                        "--last4", "9876", "--alias", "visa")
+        self.assertEqual(add("tarjeta VISA Bancol")["method_name"], "VISA Bancolombia")
+        self.assertEqual(add("tarjeta ****9876")["method_name"], "VISA Davivienda")
+        ambiguous = add("visa")
+        self.assertIn("ambiguous", ambiguous["warnings"][-1])
+        fixed = self.run_script("update", str(ambiguous["id"]), "--payment-method-id", "2")
+        self.assertEqual(fixed["method_last4"], "9876")
+        self.assertIn("unknown", add("nequi")["warnings"][-1])
+        self.assertEqual(add("visa 4111 1111 1111 1111")["payment_method"], "visa ****1111")
+        full = self.run_script("method-add", "--name", "x", "--type", "cash",
+                               "--last4", "4111111111111111")
+        self.assertNotIn("4111", full["error"])
+        summary = self.run_script("summary")["by_payment_method"]
+        self.assertIn("VISA Bancolombia", [row["payment_method"] for row in summary])
+        self.run_script("method-delete", "1")
+        self.assertIsNone(self.run_script("list", "--limit", "100")["expenses"][-1]["method_name"])
+
     def test_photo_without_path_warns(self):
         added = self.run_script("add", "--source", "photo", "--total", "1", "--merchant", "x",
                                 "--date", "2026-12-20", **self.fake_drive(0))

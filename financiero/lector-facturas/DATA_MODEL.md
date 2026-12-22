@@ -4,12 +4,21 @@ Base de datos SQLite, por defecto en `~/.local/share/lector-facturas/expenses.db
 
 ## Actual
 
-Una sola tabla.
+Dos tablas: cada gasto puede apuntar a un medio de pago.
 
 ```mermaid
 erDiagram
+    PAYMENT_METHODS |o--o{ EXPENSES : "paga"
+    PAYMENT_METHODS {
+        integer id PK
+        text name UK
+        text type "credit, debit, cash, wallet, transfer"
+        text last4 "ultimos 4 digitos"
+        text aliases "lista en JSON"
+    }
     EXPENSES {
         integer id PK
+        integer payment_method_id FK
         text created_at "fecha de subida"
         text status "ready o review"
         text source "photo o text"
@@ -22,7 +31,7 @@ erDiagram
         real total
         real tax "impuestos"
         text currency "COP por defecto"
-        text payment_method
+        text payment_method "como se escribio"
         text category
         text items "lista en JSON"
         text image_hash UK "detecta fotos repetidas"
@@ -35,7 +44,7 @@ erDiagram
 - `pending_file` tiene valor mientras la foto está esperando subirse.
 - `items` se guarda, pero no aparece en `list`, `summary` ni en el CSV.
 
-## Propuesta (no implementada)
+## Propuesta (solo `PAYMENT_METHODS` está implementada)
 
 ```mermaid
 erDiagram
@@ -76,5 +85,5 @@ erDiagram
 `EXPENSES` muestra solo las claves y algunas columnas. La dirección y la ciudad seguirían en
 `EXPENSES`, porque un mismo establecimiento puede tener varias sedes.
 
-Orden sugerido: `EXPENSE_ITEMS` primero; `MERCHANTS` y `PAYMENT_METHODS` más adelante;
+Orden sugerido para lo pendiente: `EXPENSE_ITEMS` primero; `MERCHANTS` más adelante;
 `CATEGORIES` solo si las categorías van a cambiar seguido.

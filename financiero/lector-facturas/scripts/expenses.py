@@ -25,6 +25,12 @@ MAX_ID = 2**63 - 1  # largest integer SQLite can store
 MAX_LIMIT = 1000
 MAX_IMAGE_BYTES = 32 * 1024 * 1024  # Discord's default attachment limit in Hermes
 UPLOAD_TIMEOUT = 90  # seconds
+METHOD_TYPES = ["credit", "debit", "cash", "wallet", "transfer"]
+# 12 to 19 digits, possibly separated by spaces or dashes: a full card number
+CARD_NUMBER = re.compile(r"(?<!\d)(?:\d[ -]?){8,15}(\d{4})(?!\d)")
+# Expense rows together with the registered payment method, if any
+SELECT_EXPENSES = ("SELECT e.*, m.name AS method_name, m.last4 AS method_last4 FROM expenses e"
+                   " LEFT JOIN payment_methods m ON m.id = e.payment_method_id")
 
 
 class JsonParser(argparse.ArgumentParser):
@@ -35,6 +41,19 @@ class JsonParser(argparse.ArgumentParser):
 def clean_text(text: str) -> str | None:
     """Trim and collapse tabs, newlines and repeated spaces; blank becomes None."""
     return " ".join(text.split()) or None
+
+
+def payment_text(text: str) -> str | None:
+    """Like clean_text, but a full card number is never kept: only its last 4 digits."""
+    value = clean_text(text)
+    return CARD_NUMBER.sub(r"****\1", value) if value else None
+
+
+def last_four(text: str) -> str:
+    if not re.fullmatch(r"\d{4}", text.strip()):
+        # The message must not echo the input, which could be a card number
+        raise argparse.ArgumentTypeError("give exactly the last 4 digits, never the full number")
+    return text.strip()
 
 
 def currency_code(text: str) -> str | None:
@@ -100,7 +119,9 @@ def item(text: str) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     fields = JsonParser(add_help=False)
     for name in TEXT_FIELDS:
-        fields.add_argument(f"--{name.replace('_', '-')}", type=clean_text)
+        parse = payment_text if name == "payment_method" else clean_text
+        fields.add_argument(f"--{name.replace('_', '-')}", type=parse)
+    fields.add_argument("--payment-method-id", type=bounded_int(MAX_ID))
     fields.add_argument("--date", dest="purchase_date", type=iso_date)
     fields.add_argument("--total", type=amount)
     fields.add_argument("--tax", type=amount)
@@ -121,6 +142,15 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument("--month", type=month)
     listing.add_argument("--limit", type=bounded_int(MAX_LIMIT), default=20)
     commands.add_parser("summary").add_argument("--month", type=month)
+    method = JsonParser(add_help=False)
+    method.add_argument("--name", type=payment_text)
+    method.add_argument("--type", choices=METHOD_TYPES)
+    method.add_argument("--last4", type=last_four)
+    method.add_argument("--alias", dest="aliases", type=payment_text, action="append")
+    commands.add_parser("method-add", parents=[method])
+    commands.add_parser("method-update", parents=[method]).add_argument("id", type=bounded_int(MAX_ID))
+    commands.add_parser("method-delete").add_argument("id", type=bounded_int(MAX_ID))
+    commands.add_parser("method-list")
     commands.add_parser("sync")
     commands.add_parser("export").add_argument("--output", type=Path, required=True)
     return parser
@@ -149,10 +179,115 @@ def connect() -> sqlite3.Connection:
         payment_method TEXT, category TEXT)""")
     # Columns added after the first version
     existing = {row["name"] for row in db.execute("PRAGMA table_info(expenses)")}
-    for column in ("drive_path", "pending_file"):
+    for column, kind in (("drive_path", "TEXT"), ("pending_file", "TEXT"),
+                         ("payment_method_id", "INTEGER")):
         if column not in existing:
-            db.execute(f"ALTER TABLE expenses ADD COLUMN {column} TEXT")
+            db.execute(f"ALTER TABLE expenses ADD COLUMN {column} {kind}")
+    db.execute("""CREATE TABLE IF NOT EXISTS payment_methods (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, type TEXT NOT NULL,
+        last4 TEXT, aliases TEXT NOT NULL DEFAULT '[]')""")
     return db
+
+
+def words(text: str) -> str:
+    """Lowercase words without accents, padded so whole words can be searched."""
+    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return f" {' '.join(re.findall(r'[a-z0-9]+', ascii_text.lower()))} "
+
+
+def match_method(db, text: str) -> tuple[int | None, str | None]:
+    """Find the registered method that a free text refers to: (id, warning)."""
+    methods = db.execute("SELECT * FROM payment_methods").fetchall()
+    if not methods:
+        return None, None
+    haystack = words(text)
+    digits = set(re.findall(r"(?<!\d)\d{4}(?!\d)", text))
+    scores = {}
+    for method in methods:
+        if digits and method["last4"] and method["last4"] not in digits:
+            continue  # the text names a different card
+        names = [method["name"], *json.loads(method["aliases"])]
+        score = max((len(words(n)) for n in names if words(n).strip() and words(n) in haystack),
+                    default=0)
+        if method["last4"] in digits:
+            score += 1000  # the digits are the strongest evidence
+        if score:
+            scores[method["id"]] = score
+    if not scores:
+        return None, f"unknown payment method: {text}"
+    best = [key for key, score in scores.items() if score == max(scores.values())]
+    if len(best) > 1:
+        return None, f"ambiguous payment method, it can be any of the ids {best}"
+    return best[0], None
+
+
+def resolve_method(db, args) -> str | None:
+    """Set args.payment_method_id from the id or the text. Returns a warning, if any."""
+    if args.payment_method_id:
+        found = db.execute("SELECT 1 FROM payment_methods WHERE id = ?",
+                           (args.payment_method_id,)).fetchone()
+        if not found:
+            raise ValueError(f"payment method #{args.payment_method_id} does not exist")
+        return None
+    if not args.payment_method:
+        return None
+    args.payment_method_id, warning = match_method(db, args.payment_method)
+    return warning
+
+
+def link_unassigned(db) -> int:
+    """Link earlier expenses that now match a registered method."""
+    linked = 0
+    rows = db.execute("SELECT id, payment_method FROM expenses WHERE payment_method_id IS NULL"
+                      " AND payment_method IS NOT NULL").fetchall()
+    for row in rows:
+        method_id, _ = match_method(db, row["payment_method"])
+        if method_id:
+            db.execute("UPDATE expenses SET payment_method_id = ? WHERE id = ?",
+                       (method_id, row["id"]))
+            linked += 1
+    return linked
+
+
+def public_method(row) -> dict:
+    return {**{k: row[k] for k in ("id", "name", "type", "last4")},
+            "aliases": json.loads(row["aliases"])}
+
+
+def run_method(db, args) -> dict:
+    if args.command == "method-list":
+        rows = db.execute("SELECT * FROM payment_methods ORDER BY id")
+        return {"payment_methods": [public_method(r) for r in rows]}
+    if args.command == "method-delete":
+        require_found_method(db.execute("DELETE FROM payment_methods WHERE id = ?", (args.id,)),
+                             args.id)
+        db.execute("UPDATE expenses SET payment_method_id = NULL WHERE payment_method_id = ?",
+                   (args.id,))
+        return {"deleted_payment_method": args.id}
+    changes = {k: getattr(args, k) for k in ("name", "type", "last4") if getattr(args, k)}
+    if args.aliases:
+        changes["aliases"] = json.dumps([a for a in args.aliases if a], ensure_ascii=False)
+    if args.command == "method-add":
+        if "name" not in changes or "type" not in changes:
+            raise ValueError("--name and --type are required")
+        method_id = db.execute(
+            f"INSERT INTO payment_methods ({', '.join(changes)})"
+            f" VALUES ({', '.join('?' * len(changes))})", tuple(changes.values())).lastrowid
+    else:
+        if not changes:
+            raise ValueError("nothing to update")
+        method_id = args.id
+        columns = ", ".join(f"{name} = ?" for name in changes)
+        require_found_method(db.execute(f"UPDATE payment_methods SET {columns} WHERE id = ?",
+                                        (*changes.values(), method_id)), method_id)
+    linked = link_unassigned(db)
+    row = db.execute("SELECT * FROM payment_methods WHERE id = ?", (method_id,)).fetchone()
+    return {**public_method(row), "linked_expenses": linked}
+
+
+def require_found_method(cursor, method_id: int) -> None:
+    if cursor.rowcount == 0:
+        raise ValueError(f"payment method #{method_id} does not exist")
 
 
 def find_warnings(db, args) -> list[str]:
@@ -231,11 +366,13 @@ def add_expense(db, args) -> dict:
     args.category = args.category or "other"
     if args.source == "text":
         args.purchase_date = args.purchase_date or date.today().isoformat()
-    warnings = find_warnings(db, args)
+    method_warning = resolve_method(db, args)
+    warnings = find_warnings(db, args) + ([method_warning] if method_warning else [])
     values = {field: getattr(args, field) for field in FIELDS}
     values.update(created_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                   status="review" if warnings else "ready", source=args.source,
-                  image_hash=image_hash, items=json.dumps(args.items, ensure_ascii=False))
+                  image_hash=image_hash, items=json.dumps(args.items, ensure_ascii=False),
+                  payment_method_id=args.payment_method_id)
     # Column names come from the code, never from the user
     cursor = db.execute(
         f"INSERT INTO expenses ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
@@ -259,12 +396,15 @@ def add_expense(db, args) -> dict:
                         str(pending), expense_id))
     elif remote and args.source == "photo":
         warnings.append("photo not uploaded to Drive: no image path was given")
-    return {"id": expense_id, **{f: values[f] for f in FIELDS},
+    saved = db.execute(f"{SELECT_EXPENSES} WHERE e.id = ?", (expense_id,)).fetchone()
+    return {**public_row(saved),
             "status": values["status"], "warnings": warnings}
 
 
 def public_row(row) -> dict:
-    return {k: row[k] for k in ("id", "status", *FIELDS, "drive_path")}
+    keys = ("id", "status", *FIELDS, "drive_path", "payment_method_id", "method_name",
+            "method_last4")
+    return {k: row[k] for k in keys}
 
 
 def require_found(cursor, expense_id: int) -> None:
@@ -275,8 +415,9 @@ def require_found(cursor, expense_id: int) -> None:
 def export_csv(db, output: Path) -> dict:
     if output.suffix.lower() != ".csv":
         raise ValueError("the output file must end in .csv")
-    columns = ["id", "created_at", "status", *FIELDS, "drive_path"]
-    rows = db.execute(f"SELECT {', '.join(columns)} FROM expenses ORDER BY id").fetchall()
+    columns = ["id", "created_at", "status", *FIELDS, "drive_path", "method_name",
+               "method_last4"]
+    rows = db.execute(f"SELECT {', '.join(columns)} FROM ({SELECT_EXPENSES}) ORDER BY id").fetchall()
     # "x" never overwrites: it fails if the path exists, including as a symlink
     with output.open("x", newline="", encoding="utf-8-sig") as file:
         writer = csv.writer(file)
@@ -289,12 +430,17 @@ def export_csv(db, output: Path) -> dict:
 
 
 def run(db, args) -> dict:
+    if args.command.startswith("method-"):
+        return run_method(db, args)
     # Undated expenses count towards the month they were recorded
     in_month = "substr(coalesce(purchase_date, created_at), 1, 7) = ?"
     if args.command == "add":
         return add_expense(db, args)
     if args.command == "update":
+        warning = resolve_method(db, args)
         changes = {f: getattr(args, f) for f in (*FIELDS, "status") if getattr(args, f) is not None}
+        if args.payment_method or args.payment_method_id:
+            changes["payment_method_id"] = args.payment_method_id
         if not changes:
             raise ValueError("nothing to update")
         if changes.get("total") == 0:
@@ -302,7 +448,8 @@ def run(db, args) -> dict:
         columns = ", ".join(f"{name} = ?" for name in changes)
         require_found(db.execute(f"UPDATE expenses SET {columns} WHERE id = ?",
                                  (*changes.values(), args.id)), args.id)
-        return public_row(db.execute("SELECT * FROM expenses WHERE id = ?", (args.id,)).fetchone())
+        row = db.execute(f"{SELECT_EXPENSES} WHERE e.id = ?", (args.id,)).fetchone()
+        return {**public_row(row), "warnings": [warning] if warning else []}
     if args.command == "delete":
         row = db.execute("SELECT drive_path, pending_file FROM expenses WHERE id = ?",
                          (args.id,)).fetchone()
@@ -314,7 +461,7 @@ def run(db, args) -> dict:
         return {"deleted": args.id, "kept_in_drive": row["drive_path"]}
     if args.command == "list":
         where, params = (f"WHERE {in_month}", (args.month,)) if args.month else ("", ())
-        rows = db.execute(f"SELECT * FROM expenses {where} ORDER BY id DESC LIMIT ?",
+        rows = db.execute(f"{SELECT_EXPENSES} {where} ORDER BY e.id DESC LIMIT ?",
                           (*params, args.limit))
         return {"expenses": [public_row(r) for r in rows]}
     if args.command == "summary":
@@ -322,7 +469,13 @@ def run(db, args) -> dict:
         rows = db.execute(
             "SELECT currency, category, sum(total) AS total, count(*) AS count FROM expenses"
             f" WHERE {in_month} GROUP BY 1, 2 ORDER BY 1, 3 DESC", (selected,))
-        return {"month": selected, "totals": [dict(r) for r in rows]}
+        totals = [dict(r) for r in rows]
+        methods = db.execute(
+            "SELECT currency, coalesce(method_name, 'unassigned') AS payment_method,"
+            f" method_last4 AS last4, sum(total) AS total, count(*) AS count FROM ({SELECT_EXPENSES})"
+            f" WHERE {in_month} GROUP BY currency, payment_method_id ORDER BY 1, 4 DESC", (selected,))
+        return {"month": selected, "totals": totals,
+                "by_payment_method": [dict(r) for r in methods]}
     return export_csv(db, args.output)
 
 
