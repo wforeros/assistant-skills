@@ -38,6 +38,7 @@ Script: `python3 ${HERMES_SKILL_DIR}/scripts/expenses.py <command>`. Every comma
 | `method-add --name N --type T [--bank B] [--last4 1234] [--alias A]` | Register a payment method |
 | `method-update ID [same options]` | Change one (`--alias` replaces all aliases) |
 | `method-delete ID` | Remove one; its expenses are kept |
+| `report [--format pdf\|csv] [--month YYYY-MM]` | General report to send to the user |
 | `export --output FILE.csv` | Export everything to a new CSV file (never overwrites) |
 
 Fields: `--description --merchant --tax-id --address --city --date YYYY-MM-DD
@@ -74,6 +75,15 @@ Example:
 - On an `unknown payment method` warning, ask whether to register it. Run `method-add` only if
   the user agrees. On an `ambiguous` warning, ask which one and run
   `update ID --payment-method-id N`.
+
+## Reports
+- When the user asks for a report, run `report`. Use `--format csv` only if they ask for CSV (or
+  a spreadsheet); otherwise it is a PDF. Without `--month` it includes every expense.
+- Send the file by writing `MEDIA:` followed by the returned `path` on its own line of your reply,
+  e.g. `MEDIA:/home/pi/.local/share/lector-facturas/reports/gastos-todos.pdf`.
+- The report file is temporary (removed after an hour). Send it right away; if the user asks
+  again later, run `report` again instead of reusing an old path.
+- `export` is for a full data dump with every column, not for reports.
 
 ## Deleting an expense
 - With an id ("borra el 12"): run `delete 12` and reply which id was deleted.

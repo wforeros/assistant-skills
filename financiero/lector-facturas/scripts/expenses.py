@@ -10,11 +10,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 import unicodedata
 from datetime import date, datetime
 from pathlib import Path
 
 import migrations
+from report import safe_cell, totals_by_currency, write_csv, write_pdf
 
 CATEGORIES = ["groceries", "restaurant", "transport", "health", "home", "leisure", "other"]
 TEXT_FIELDS = ["description", "merchant", "tax_id", "address", "city", "payment_method"]
@@ -27,6 +29,7 @@ MAX_ID = 2**63 - 1  # largest integer SQLite can store
 MAX_LIMIT = 1000
 MAX_IMAGE_BYTES = 32 * 1024 * 1024  # Discord's default attachment limit in Hermes
 UPLOAD_TIMEOUT = 90  # seconds
+REPORT_TTL = 3600  # seconds a generated report is kept, long enough to be sent
 METHOD_TYPES = ["credit", "debit", "cash", "wallet", "transfer"]
 # 12 to 19 digits, possibly separated by spaces or dashes: a full card number
 CARD_NUMBER = re.compile(r"(?<!\d)(?:\d[ -]?){8,15}(\d{4})(?!\d)")
@@ -154,6 +157,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("method-update", parents=[method]).add_argument("id", type=bounded_int(MAX_ID))
     commands.add_parser("method-delete").add_argument("id", type=bounded_int(MAX_ID))
     commands.add_parser("method-list")
+    report = commands.add_parser("report")
+    report.add_argument("--format", choices=["pdf", "csv"], default="pdf")
+    report.add_argument("--month", type=month)
+    report.add_argument("--output", type=Path)
     commands.add_parser("sync")
     commands.add_parser("db-status")
     commands.add_parser("db-migrate")
@@ -414,10 +421,48 @@ def export_csv(db, output: Path) -> dict:
         writer = csv.writer(file)
         writer.writerow(columns)
         for row in rows:
-            # Stop spreadsheets from running receipt text as a formula
-            writer.writerow(["'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@"))
-                             else v for v in row])
+            writer.writerow([safe_cell(v) for v in row])
     return {"path": str(output.resolve()), "count": len(rows)}
+
+
+def reports_folder() -> Path:
+    return database_path().parent / "reports"
+
+
+def purge_reports() -> None:
+    """Delete old generated reports. Files the user saved with --output are never touched."""
+    for report in reports_folder().glob("gastos-*"):
+        try:
+            if time.time() - report.stat().st_mtime > REPORT_TTL:
+                report.unlink()
+        except OSError:
+            pass  # cleaning up must never break a command
+
+
+def build_report(db, args) -> dict:
+    """Every expense (or one month), oldest first, one line per purchase."""
+    where, params = ("", ())
+    if args.month:
+        where, params = "WHERE substr(coalesce(purchase_date, created_at), 1, 7) = ?", (args.month,)
+    rows = db.execute(f"{SELECT_EXPENSES} {where}"
+                      " ORDER BY coalesce(e.purchase_date, e.created_at), e.id", params).fetchall()
+    if not rows:
+        raise ValueError("there are no expenses to report")
+    output = args.output
+    if output is None:
+        folder = reports_folder()
+        folder.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        output = folder / f"gastos-{args.month or 'todos'}-{stamp}.{args.format}"
+    if output.suffix.lower() != f".{args.format}":
+        raise ValueError(f"the output file must end in .{args.format}")
+    if args.format == "csv":
+        write_csv(rows, output)
+    else:
+        title = f"Reporte de gastos - {args.month or 'todos'} (generado {date.today().isoformat()})"
+        write_pdf(rows, output, title)
+    return {"path": str(output.resolve()), "format": args.format, "count": len(rows),
+            "totals": totals_by_currency(rows)}
 
 
 def run(db, args) -> dict:
@@ -427,6 +472,8 @@ def run(db, args) -> dict:
     in_month = "substr(coalesce(purchase_date, created_at), 1, 7) = ?"
     if args.command == "add":
         return add_expense(db, args)
+    if args.command == "report":
+        return build_report(db, args)
     if args.command == "update":
         warning = resolve_method(db, args)
         changes = {f: getattr(args, f) for f in (*FIELDS, "status") if getattr(args, f) is not None}
@@ -497,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         db = connect()
+        purge_reports()
         try:
             if args.command.startswith("db-"):
                 result = run_schema(db, args)

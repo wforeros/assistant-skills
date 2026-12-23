@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -198,6 +199,44 @@ class ExpensesTests(unittest.TestCase):
                                 "--date", "2026-12-20", **self.fake_drive(0))
         self.assertIn("not uploaded", added["warnings"][0])
         self.assertFalse((self.folder / "calls").exists())
+
+    def test_report_defaults_to_pdf(self):
+        self.assertIn("no expenses", self.run_script("report")["error"])
+        for number in range(60):
+            self.run_script("add", "--source", "text", "--total", str(1000 + number),
+                            "--date", "2026-12-20", "--merchant", "Éxito (Calle \\ 5)",
+                            "--description", "cervezas", "--payment-method", "VISA")
+        report = self.run_script("report")
+        self.assertEqual((report["format"], report["count"]), ("pdf", 60))
+        data = Path(report["path"]).read_bytes()
+        self.assertTrue(data.startswith(b"%PDF-") and data.endswith(b"%%EOF\n"))
+        self.assertGreater(data.count(b"/Type /Page /Parent"), 1)
+        self.assertIn("Éxito".encode("cp1252"), data)
+        # Every cross-reference offset points at its object
+        table = data[int(data.rsplit(b"startxref\n", 1)[1].split()[0]):]
+        for number, offset in enumerate(re.findall(rb"(\d{10}) 00000 n", table), 1):
+            self.assertTrue(data[int(offset):].startswith(b"%d 0 obj" % number))
+
+    def test_old_reports_are_removed(self):
+        self.run_script("add", "--source", "text", "--total", "5")
+        first = Path(self.run_script("report")["path"])
+        kept = self.folder / "mine.pdf"
+        self.run_script("report", "--output", str(kept))
+        for path in (first, kept):
+            os.utime(path, (0, 0))
+        self.run_script("list")
+        self.assertFalse(first.exists())
+        self.assertTrue(kept.exists())
+
+    def test_csv_report(self):
+        self.run_script("add", "--source", "text", "--total", "5", "--date", "2026-11-02",
+                        "--merchant", "=1+1", "--description", "a", "--payment-method", "nequi")
+        report = self.run_script("report", "--format", "csv", "--month", "2026-11")
+        lines = Path(report["path"]).read_text(encoding="utf-8-sig").splitlines()
+        self.assertEqual(lines, ["fecha,nombre,descripcion,medio_de_pago,total,moneda",
+                                 "2026-11-02,'=1+1,a,nequi,5.0,COP"])
+        self.assertFalse(self.run_script("report", "--month", "2026-01")["ok"])
+        self.assertFalse(self.run_script("report", "--output", report["path"])["ok"])
 
     def test_export_never_overwrites(self):
         target = self.folder / "other.csv"
